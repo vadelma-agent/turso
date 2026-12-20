@@ -17,6 +17,16 @@ This project depends on rustls, rustls-native-certs, and tokio-rustls, distribut
 * Homepage: https://github.com/rustls/rustls-native-certs
 * Homepage: https://github.com/rustls/tokio-rustls
 
+This project depends on smallvec, distributed by the Servo Project Developers:
+
+* License: licenses/bindings/rust/smallvec-mit-license.md (MIT License)
+* Homepage: https://github.com/servo/rust-smallvec
+
+This project depends on compact_str, distributed by Parker Timmerman:
+
+* License: licenses/ast/compact_str-mit-license.md (MIT License)
+* Homepage: https://github.com/ParkMyCar/compact_str
+
 This project depends on rustls-platform-verifier, distributed by the rustls project:
 
 * License: licenses/serverless/rust/rustls-platform-verifier-mit-license.md (MIT License)
@@ -82,6 +92,12 @@ This project depends on tantivy-common, distributed by the Tantivy project autho
 
 * License: licenses/core/tantivy-common-mit-license.md (MIT License)
 * Homepage: https://github.com/quickwit-oss/tantivy
+
+This project depends on rust-stemmers, distributed by Jakob Demler and CurrySoftware:
+
+* License: licenses/core/rust-stemmers-mit-license.md (MIT License)
+* License: licenses/core/rust-stemmers-bsd-3-clause-license.md (BSD 3-Clause License, Snowball algorithms)
+* Homepage: https://github.com/CurrySoftware/rust-stemmers
 
 This project depends on windows-sys, distributed by the Microsoft:
 

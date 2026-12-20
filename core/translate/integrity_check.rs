@@ -127,7 +127,7 @@ fn emit_integrity_result_row(program: &mut ProgramBuilder, registers: &Registers
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: 0,
-        on_error: None,
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
         description: String::new(),
     });
@@ -280,6 +280,7 @@ fn translate_integrity_check_for_schema(
                 indexed: None,
                 plan_estimate: None,
                 row_filter: None,
+                permissions: None,
             }],
             vec![],
         );
@@ -368,7 +369,7 @@ fn translate_integrity_check_for_schema(
                 *idx,
             )?;
 
-            let col_name = col.name.as_deref().unwrap_or("");
+            let col_name = col.name.as_str();
             // As in SQLite, a NULL in a NOT NULL column is reported once and
             // skips the type check: a stored NaN reads as NULL but has the
             // REAL serial type, so the type check would report it again.

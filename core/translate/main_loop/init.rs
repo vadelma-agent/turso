@@ -594,11 +594,8 @@ fn right_join_metadata(
             .iter()
             .enumerate()
             .map(|(key_position, &column_position)| {
-                let name = table.table.columns()[column_position]
-                    .name
-                    .clone()
-                    .unwrap_or_default();
-                IndexColumn::new(&name, key_position, CollationSeq::BINARY)
+                let name = &table.table.columns()[column_position].name;
+                IndexColumn::new(name, key_position, CollationSeq::BINARY)
             })
             .try_collect::<crate::alloc::Vec<_>>()?,
         None => crate::alloc::vec![IndexColumn::new("rowid", 0, CollationSeq::BINARY)],
@@ -707,7 +704,7 @@ fn emit_percentile_fraction_check(
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
         description: "percentile value is not between 0 and 1".to_string(),
-        on_error: None,
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(done);

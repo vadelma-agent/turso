@@ -6,6 +6,7 @@ use crate::incremental::view::TransactionChanges;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_points::{FailureInjector, YieldInjector};
 use crate::namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
+use crate::schema::ident::Ident;
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
 use crate::statement::{SqlText, StatementOrigin};
@@ -23,7 +24,7 @@ use crate::types::{WalFrameInfo, WalState};
 #[cfg(feature = "fs")]
 use crate::util::{OpenMode, OpenOptions};
 use crate::vdbe::builder::ProgramBuilder;
-use crate::vdbe::insn::Insn;
+use crate::vdbe::insn::{DeferredFkCounter, Insn};
 use crate::vdbe::MvccCommitStateMachine;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
 use crate::Page;
@@ -150,11 +151,27 @@ impl TempDbContext {
     }
 }
 
+/// The foreign key violations that a transaction counts until COMMIT, one
+/// count for each [DeferredFkCounter]. Savepoints and statements keep a copy
+/// and give it back when they roll back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DeferredFkViolations {
+    deferred_keys: isize,
+    immediate_keys: isize,
+}
+
+impl DeferredFkViolations {
+    /// The number of violations that make COMMIT fail.
+    pub(crate) fn total(self) -> isize {
+        self.deferred_keys + self.immediate_keys
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct NamedSavepointFrame {
     pub(crate) name: String,
     pub(crate) starts_transaction: bool,
-    pub(crate) deferred_fk_violations: isize,
+    pub(crate) deferred_fk_violations: DeferredFkViolations,
     /// Snapshot of `conn.schema` taken at SAVEPOINT begin. Used by
     /// ROLLBACK TO to restore the in-memory main schema without re-
     /// reading sqlite_schema from disk — disk reparse from inside a
@@ -371,18 +388,42 @@ impl StorageStatsRead {
     }
 }
 
-/// A stack of triggers. A connection has one stack for the triggers that it
-/// compiles and one for the triggers that it executes.
+/// The objects that the running statement removes together with its
+/// target. A dependent object in the scope does not stop the removal,
+/// because the same statement removes it too. The order in which the
+/// statement removes the objects does not matter.
+#[derive(Clone, Debug)]
+pub enum RemovalScope {
+    /// Every object of the namespace, for `DROP SCHEMA ... CASCADE`.
+    Namespace(NamespaceId),
+    /// The tables and views of the main database that one `DROP` or
+    /// `TRUNCATE` of several relations, or `DROP ... CASCADE`, drops or
+    /// empties.
+    Relations(Arc<[(NamespaceId, Ident)]>),
+}
+
+impl RemovalScope {
+    /// Whether the statement removes the table or view `relation` of
+    /// `namespace`: drops it with what it owns, or for `TRUNCATE` deletes
+    /// all of its rows.
+    pub(crate) fn removes(&self, namespace: NamespaceId, relation: &str) -> bool {
+        match self {
+            Self::Namespace(removed) => *removed == namespace,
+            Self::Relations(relations) => relations.iter().any(|(removed_namespace, removed)| {
+                *removed_namespace == namespace && removed.is(relation)
+            }),
+        }
+    }
+}
+
+/// A stack of triggers: the triggers that a connection executes.
 pub struct TriggerStack {
-    /// "compilation" or "execution", for the debug logs.
-    kind: &'static str,
     triggers: RwLock<Vec<Arc<Trigger>>>,
 }
 
 impl TriggerStack {
-    pub(crate) fn new(kind: &'static str) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            kind,
             triggers: RwLock::new(Vec::new()),
         }
     }
@@ -393,15 +434,14 @@ impl TriggerStack {
     }
 
     pub(crate) fn push(&self, trigger: Arc<Trigger>) {
-        tracing::debug!("Starting trigger {}: {}", self.kind, trigger.name);
+        tracing::debug!("Starting trigger execution: {}", trigger.name);
         self.triggers.write().push(trigger);
     }
 
     pub(crate) fn pop(&self) {
         let trigger = self.triggers.write().pop();
         tracing::debug!(
-            "Ending trigger {}: {:?}",
-            self.kind,
+            "Ending trigger execution: {:?}",
             trigger.as_ref().map(|t| &t.name)
         );
     }
@@ -594,10 +634,9 @@ pub struct Connection {
     /// The state is integer as we may want to spawn deep nested programs (e.g. Root -[run]-> S1 -[run]-> S2 -[run]-> ...)
     /// and we need to track current nestedness depth in order to properly understand when we will reach the root back again
     nestedness: AtomicI32,
-    /// Stack of currently compiling triggers to prevent recursive trigger subprogram compilation
-    pub(super) compiling_triggers: TriggerStack,
-    /// Stack of currently executing triggers to prevent recursive trigger execution
-    /// Only prevents the same trigger from firing again, allowing different triggers on the same table to fire
+    /// The triggers that run now, the innermost last. A trigger does not fire
+    /// while it runs (see `op_program`), but other triggers on the same table
+    /// fire.
     pub executing_triggers: TriggerStack,
     pub(crate) encryption_key: Option<EncryptionKey>,
     sync_mode: AtomicSyncMode,
@@ -617,12 +656,15 @@ pub struct Connection {
     is_mvcc_bootstrap_connection: AtomicBool,
     /// Whether pragma foreign_keys=ON for this connection
     fk_pragma: CompiledFlag,
-    /// The namespace whose objects this connection is dropping one statement
-    /// at a time.
-    namespace_being_dropped: RwLock<Option<NamespaceId>>,
+    /// What the statements that this connection prepares remove together
+    /// with their targets.
+    removal_scope: RwLock<Option<RemovalScope>>,
     /// Whether pragma defer_foreign_keys=ON for this connection
     defer_fk_pragma: CompiledFlag,
-    pub(crate) fk_deferred_violations: AtomicIsize,
+    /// The count of [DeferredFkCounter::DeferredKeys].
+    fk_deferred_violations_of_deferred_keys: AtomicIsize,
+    /// The count of [DeferredFkCounter::ImmediateKeys].
+    fk_deferred_violations_of_immediate_keys: AtomicIsize,
     /// Whether non-TEMP triggers fire for statements prepared on this
     /// connection. TEMP triggers always fire, matching SQLite's
     /// `SQLITE_DBCONFIG_ENABLE_TRIGGER`. Not exposed as a PRAGMA: a SQL
@@ -850,8 +892,7 @@ impl Connection {
                 crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
             metrics: RwLock::new(ConnectionMetrics::new()),
             nestedness: AtomicI32::new(0),
-            compiling_triggers: crate::connection::TriggerStack::new("compilation"),
-            executing_triggers: crate::connection::TriggerStack::new("execution"),
+            executing_triggers: crate::connection::TriggerStack::new(),
             encryption_key,
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(crate::TempStore::Default),
@@ -868,10 +909,11 @@ impl Connection {
                 crate::connection::SubqueryUnnestingMode::Auto,
             ),
             enable_load_extension: AtomicBool::new(db.can_load_extensions()),
-            fk_pragma: CompiledFlag::new(false),
-            namespace_being_dropped: RwLock::new(None),
+            fk_pragma: CompiledFlag::new(db.dialect_ref().enforces_foreign_keys_by_default()),
+            removal_scope: RwLock::new(None),
             defer_fk_pragma: CompiledFlag::new(false),
-            fk_deferred_violations: AtomicIsize::new(0),
+            fk_deferred_violations_of_deferred_keys: AtomicIsize::new(0),
+            fk_deferred_violations_of_immediate_keys: AtomicIsize::new(0),
             triggers_enabled: CompiledFlag::new(true),
             writes_stored_values: CompiledFlag::new(false),
             n_active_writes: AtomicI32::new(0),
@@ -975,7 +1017,7 @@ impl Connection {
                 None,
                 self.db.dialect(),
             )?;
-            let pager = Arc::new(db._init(None, None)?);
+            let pager = db._init(None, None)?;
             pager.set_initial_page_size(page_size)?;
             return Ok(TempDatabase {
                 db,
@@ -1006,7 +1048,7 @@ impl Connection {
                 None,
                 self.db.dialect(),
             )?;
-            let pager = Arc::new(db._init(None, None)?);
+            let pager = db._init(None, None)?;
             pager.set_initial_page_size(page_size)?;
             Ok(TempDatabase {
                 db,
@@ -1026,7 +1068,7 @@ impl Connection {
                 None,
                 self.db.dialect(),
             )?;
-            let pager = Arc::new(db._init(None, None)?);
+            let pager = db._init(None, None)?;
             pager.set_initial_page_size(page_size)?;
             Ok(TempDatabase { db, pager })
         }
@@ -1043,7 +1085,7 @@ impl Connection {
             None,
             self.db.dialect(),
         )?;
-        let pager = Arc::new(db._init(None, None)?);
+        let pager = db._init(None, None)?;
         pager.set_initial_page_size(self.get_page_size())?;
         Ok(TempDatabase {
             db,
@@ -1627,16 +1669,10 @@ impl Connection {
     /// (see [`Self::prepare_engine_metadata_read`]). It is built as a
     /// statement so that reading the schema parses no SQL.
     pub(crate) fn prepare_schema_table_read(self: &Arc<Connection>) -> Result<Statement> {
-        let stmt = select_all_from(crate::schema::SCHEMA_TABLE_NAME);
-        let sql = stmt.to_string();
-        let cmd = ast::Cmd::Stmt(stmt);
-        let mut statement = self.prepare_cmd_with_input_and_origin(
-            cmd.clone(),
-            &sql,
+        self.prepare_ast_stmt_with_origin(
+            select_all_from(crate::schema::SCHEMA_TABLE_NAME),
             StatementOrigin::EngineMetadataRead,
-        )?;
-        statement.reprepare_from(cmd);
-        Ok(statement)
+        )
     }
 
     /// Prepares a schema statement of the engine's own: SQLite text whatever
@@ -1878,16 +1914,23 @@ impl Connection {
         self.fk_pragma.get()
     }
 
-    /// Names the namespace whose objects the statements prepared from now on
-    /// drop one at a time, or None. An object of that namespace that depends
-    /// on a dropped object does not stop the drop, because it is dropped too.
-    pub fn set_namespace_being_dropped(&self, namespace: Option<NamespaceId>) {
-        *self.namespace_being_dropped.write() = namespace;
-        self.bump_prepare_context_generation();
+    /// Sets what the statements prepared from now on remove together with
+    /// their targets, or None. A dependent object in `scope` does not stop
+    /// such a statement.
+    ///
+    /// Unlike the other settings that statements are compiled with, this
+    /// does not make the prepared statements of the connection prepare again:
+    /// a caller sets the scope only around the preparing and stepping of the
+    /// statements that it removes the objects with, and clears it before the
+    /// connection runs any other statement. So no statement prepared with one
+    /// scope runs with another, and a `TRUNCATE` of several tables does not
+    /// make every prepared statement of the connection prepare again.
+    pub fn set_removal_scope(&self, scope: Option<RemovalScope>) {
+        *self.removal_scope.write() = scope;
     }
 
-    pub(crate) fn namespace_being_dropped(&self) -> Option<NamespaceId> {
-        *self.namespace_being_dropped.read()
+    pub(crate) fn removal_scope(&self) -> Option<RemovalScope> {
+        self.removal_scope.read().clone()
     }
 
     /// Turns non-TEMP triggers on or off for statements prepared from now on.
@@ -1932,16 +1975,53 @@ impl Connection {
         self.automatic_index_pragma.get()
     }
 
-    pub(crate) fn clear_deferred_foreign_key_violations(&self) -> isize {
-        self.fk_deferred_violations.swap(0, Ordering::Release)
+    /// The foreign key violations that COMMIT checks.
+    pub(crate) fn deferred_fk_violations(&self) -> DeferredFkViolations {
+        DeferredFkViolations {
+            deferred_keys: self
+                .fk_deferred_violations_of_deferred_keys
+                .load(Ordering::Acquire),
+            immediate_keys: self
+                .fk_deferred_violations_of_immediate_keys
+                .load(Ordering::Acquire),
+        }
     }
 
-    pub(crate) fn get_deferred_foreign_key_violations(&self) -> isize {
-        self.fk_deferred_violations.load(Ordering::Acquire)
+    /// Gives back the violations that a savepoint or a statement saved when
+    /// it started.
+    pub(crate) fn restore_deferred_fk_violations(&self, violations: DeferredFkViolations) {
+        self.fk_deferred_violations_of_deferred_keys
+            .store(violations.deferred_keys, Ordering::Release);
+        self.fk_deferred_violations_of_immediate_keys
+            .store(violations.immediate_keys, Ordering::Release);
     }
 
-    pub(crate) fn increment_deferred_foreign_key_violations(&self, v: isize) {
-        self.fk_deferred_violations.fetch_add(v, Ordering::AcqRel);
+    /// Forgets the violations that COMMIT checks, and returns them.
+    pub(crate) fn clear_deferred_fk_violations(&self) -> DeferredFkViolations {
+        DeferredFkViolations {
+            deferred_keys: self
+                .fk_deferred_violations_of_deferred_keys
+                .swap(0, Ordering::AcqRel),
+            immediate_keys: self
+                .fk_deferred_violations_of_immediate_keys
+                .swap(0, Ordering::AcqRel),
+        }
+    }
+
+    pub(crate) fn deferred_fk_violation_count(&self, counter: DeferredFkCounter) -> isize {
+        self.deferred_fk_counter(counter).load(Ordering::Acquire)
+    }
+
+    pub(crate) fn add_deferred_fk_violations(&self, counter: DeferredFkCounter, delta: isize) {
+        self.deferred_fk_counter(counter)
+            .fetch_add(delta, Ordering::AcqRel);
+    }
+
+    fn deferred_fk_counter(&self, counter: DeferredFkCounter) -> &AtomicIsize {
+        match counter {
+            DeferredFkCounter::DeferredKeys => &self.fk_deferred_violations_of_deferred_keys,
+            DeferredFkCounter::ImmediateKeys => &self.fk_deferred_violations_of_immediate_keys,
+        }
     }
 
     pub fn maybe_update_schema(&self) {
@@ -3575,9 +3655,19 @@ impl Connection {
     /// preparing the statement again, after another connection changes the
     /// schema, translates the AST itself.
     pub fn prepare_ast_stmt(self: &Arc<Self>, statement: crate::ast::Stmt) -> Result<Statement> {
+        self.prepare_ast_stmt_with_origin(statement, StatementOrigin::Root)
+    }
+
+    /// Prepares `statement`, a statement of `origin` that its maker built as
+    /// an AST. See [`Self::prepare_ast_stmt`].
+    pub(crate) fn prepare_ast_stmt_with_origin(
+        self: &Arc<Self>,
+        statement: crate::ast::Stmt,
+        origin: StatementOrigin,
+    ) -> Result<Statement> {
         let sql = statement.to_string();
         let cmd = crate::ast::Cmd::Stmt(statement);
-        let mut stmt = self.prepare_translated_cmd(cmd.clone(), &sql)?;
+        let mut stmt = self.prepare_cmd_with_input_and_origin(cmd.clone(), &sql, origin)?;
         stmt.reprepare_from(cmd);
         Ok(stmt)
     }
@@ -3661,6 +3751,32 @@ impl Connection {
         translate::create_table_if_not_exists_is_noop(self, tbl_name)
     }
 
+    /// Fails as DROP TABLE or DROP VIEW of relation `name` of `namespace`
+    /// fails when the current role may not act as its owner. `object` names
+    /// the relation in the refusal. Outside a transaction, this sees role
+    /// changes that other connections committed.
+    pub fn check_drop_privilege(
+        self: &Arc<Self>,
+        namespace: NamespaceRef,
+        name: &str,
+        object: crate::security::permission::Object,
+    ) -> Result<()> {
+        self.maybe_update_schema();
+        translate::check_drop_privilege(self, namespace, name, object)
+    }
+
+    /// Fails as TRUNCATE of table `name` of `namespace` fails when the
+    /// current role has no TRUNCATE privilege on it. Outside a transaction,
+    /// this sees role changes that other connections committed.
+    pub fn check_truncate_privilege(
+        self: &Arc<Self>,
+        namespace: NamespaceRef,
+        name: &str,
+    ) -> Result<()> {
+        self.maybe_update_schema();
+        translate::check_truncate_privilege(self, namespace, name)
+    }
+
     /// Whether the current role may read the value of `sequence` of
     /// `namespace`, which needs SELECT or USAGE on it, as in PostgreSQL.
     pub fn may_read_sequence(&self, namespace: NamespaceRef, sequence: &str) -> bool {
@@ -3673,7 +3789,13 @@ impl Connection {
             [ast::Privilege::Select, ast::Privilege::Usage]
                 .into_iter()
                 .any(|privilege| {
-                    dialect.role_has_privilege(schema, namespace.id, sequence, role, privilege)
+                    dialect.role_has_relation_privilege(
+                        schema,
+                        namespace.id,
+                        sequence,
+                        role,
+                        privilege,
+                    )
                 })
         })
     }
@@ -3871,7 +3993,7 @@ impl Connection {
         if setting == CompiledSetting::DeferForeignKeys && !value {
             // Like SQLite, turning the pragma off also drops every counted
             // foreign key violation.
-            self.clear_deferred_foreign_key_violations();
+            self.clear_deferred_fk_violations();
         }
         changed
     }
@@ -3987,13 +4109,12 @@ impl Connection {
                 .current_qualifiers()
                 .get(&crate::util::normalize_ident(self.ident_rules(), namespace))
                 .ok_or_else(|| not_found(name))?;
-            let seq_name = crate::util::normalize_ident(self.ident_rules(), seq);
-            return get(namespace.target, &seq_name).ok_or_else(|| not_found(&seq_name));
+            return get(namespace.target, seq)
+                .ok_or_else(|| not_found(&crate::util::normalize_ident(self.ident_rules(), seq)));
         }
         let [bare_name] = names.as_slice() else {
             return Err(not_found(name));
         };
-        let seq_name = crate::util::normalize_ident(self.ident_rules(), bare_name);
         let mut namespaces = Vec::new();
         if self.temp.database.read().is_some() {
             namespaces.push(NamespaceRef::root_of(TEMP_DB_ID));
@@ -4005,8 +4126,8 @@ impl Connection {
         );
         namespaces
             .into_iter()
-            .find_map(|namespace| get(namespace, &seq_name))
-            .ok_or_else(|| not_found(&seq_name))
+            .find_map(|namespace| get(namespace, bare_name))
+            .ok_or_else(|| not_found(&crate::util::normalize_ident(self.ident_rules(), bare_name)))
     }
 
     /// Fails with `permission denied for schema` when `name`, the text of a
@@ -5370,7 +5491,7 @@ impl Connection {
     /// clear the same state.
     #[turso_macros::spec(ensures: |out| out.is_err()
         || (self.named_savepoints.read().is_empty()
-            && self.get_deferred_foreign_key_violations() == 0
+            && self.deferred_fk_violations() == DeferredFkViolations::default()
             && self.get_cdc_transaction_id() == -1
             && !self.tx_is_poisoned()))]
     pub(crate) fn finish_transaction(&self, pager: &Pager, rolled_back: bool) -> Result<()> {
@@ -5383,7 +5504,7 @@ impl Connection {
         if self.mv_store().is_none() {
             self.clear_pager_savepoints(pager)?;
         }
-        self.clear_deferred_foreign_key_violations();
+        self.clear_deferred_fk_violations();
         self.set_cdc_transaction_id(-1);
         if rolled_back {
             self.index_methods_on_transaction_rolled_back();
